@@ -1,0 +1,157 @@
+name: Secure PG Backup to R2
+
+on:
+  schedule:
+    - cron: '0 2 * * *'   # 每天 02:00 UTC，避开周三 15:13 UTC 维护窗口
+  workflow_dispatch:
+
+concurrency:
+  group: pg-db-backup
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  # 必须 >= PostgreSQL 服务器大版本；服务器 18.7 则用 18
+  PG_CLIENT_VERSION: '18'
+
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Install PostgreSQL 18 client and rclone
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y curl ca-certificates gnupg lsb-release rclone
+
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
+            https://www.postgresql.org/media/keys/ACCC4CF8.asc
+
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] \
+            https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" \
+            | sudo tee /etc/apt/sources.list.d/pgdg.list
+
+          sudo apt-get update
+          sudo apt-get install -y "postgresql-client-${PG_CLIENT_VERSION}"
+
+          /usr/lib/postgresql/${PG_CLIENT_VERSION}/bin/pg_dump --version
+
+      - name: Configure R2
+        env:
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+        run: |
+          mkdir -p ~/.config/rclone
+          cat <<EOF > ~/.config/rclone/rclone.conf
+          [r2]
+          type = s3
+          provider = Cloudflare
+          access_key_id = ${R2_ACCESS_KEY_ID}
+          secret_access_key = ${R2_SECRET_ACCESS_KEY}
+          endpoint = ${R2_ENDPOINT}
+          acl = private
+          EOF
+          chmod 600 ~/.config/rclone/rclone.conf
+
+      - name: Execute Backup and Verify
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: |
+          set -o pipefail
+
+          PG_DUMP="/usr/lib/postgresql/${PG_CLIENT_VERSION}/bin/pg_dump"
+          if [ ! -x "$PG_DUMP" ]; then
+            echo "Error: pg_dump not found at $PG_DUMP"
+            exit 1
+          fi
+
+          echo "Starting pg_dump..."
+
+          # GitHub Actions 默认 bash -e，先关掉才能拿到管道真实退出码
+          set +e
+          "$PG_DUMP" "$DATABASE_URL" \
+            --format=plain \
+            --encoding=UTF8 \
+            --no-owner \
+            --no-privileges \
+            --clean \
+            --if-exists \
+            --lock-wait-timeout=60000 \
+            | gzip > latest_backup.sql.gz
+          DUMP_STATUS=$?
+          set -e
+
+          echo "Verifying backup integrity..."
+
+          # 1. pg_dump 退出码
+          if [ "$DUMP_STATUS" -ne 0 ]; then
+            echo "Error: pg_dump failed with exit code $DUMP_STATUS"
+            exit 1
+          fi
+
+          # 2. 文件大小（空库可把 10240 调小）
+          FILE_SIZE=$(stat -c%s "latest_backup.sql.gz")
+          if [ "$FILE_SIZE" -lt 10240 ]; then
+            echo "Error: Backup file is too small ($FILE_SIZE bytes). Suspected failure."
+            exit 1
+          fi
+
+          # 3. gzip 压缩流完整性
+          if ! gzip -t latest_backup.sql.gz; then
+            echo "Error: gzip integrity check failed."
+            exit 1
+          fi
+
+          # 4. PG plain dump 完成标记
+          if ! zcat latest_backup.sql.gz | tail -n 20 \
+            | grep -F "PostgreSQL database dump complete" > /dev/null; then
+            echo "Error: completion marker not found. Backup is truncated."
+            exit 1
+          fi
+
+          echo "Verification passed. File size: $FILE_SIZE bytes."
+
+          # 5. 全部通过才覆盖上传
+          rclone copy latest_backup.sql.gz "r2:${{ secrets.R2_BUCKET }}/" \
+            --s3-no-check-bucket \
+            --checksum \
+            -q
+
+          echo "Successfully uploaded to R2."
+
+      - name: Cleanup Secrets
+        if: always()
+        run: |
+          rm -rf ~/.config/rclone
+          rm -f latest_backup.sql.gz
+
+  keepalive:
+    runs-on: ubuntu-latest
+    needs: backup
+    if: always()
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Configure git identity
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Pull latest changes
+        run: git pull --rebase origin main
+
+      - name: Push keepalive commit with timestamp
+        run: |
+          TIMESTAMP=$(date -u +'%Y-%m-%d %H:%M:%S UTC')
+          git commit --allow-empty -m "chore: keepalive ${TIMESTAMP} [skip ci]"
+          git push origin main
